@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+quiz_results.json
+.env
+.streamlit/secrets.toml
