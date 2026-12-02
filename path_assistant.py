@@ -101,49 +101,102 @@ class PathFinder:
     def __init__(self, graph):
         self.graph = graph
 
+    @staticmethod
+    def safety_cost(distance, safety):
+        """Edge cost used by A*: distance plus a penalty for low safety."""
+        return distance + (10 - safety) * 50
+
+    def _meters_per_unit(self):
+        """Largest scale k such that k * straight-line distance never exceeds an
+        edge's walking distance. Using it keeps the heuristic admissible."""
+        pos = self.graph.node_positions
+        ratios = []
+        for u, nbrs in self.graph.graph.items():
+            for v, (dist, _) in nbrs.items():
+                (x1, y1), (x2, y2) = pos[u], pos[v]
+                d = ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5
+                if d > 0:
+                    ratios.append(dist / d)
+        return min(ratios) if ratios else 0.0
+
+    def heuristic(self, node, goal):
+        """Straight-line distance to the goal in metres (never overestimates)."""
+        (x1, y1), (x2, y2) = self.graph.node_positions[node], self.graph.node_positions[goal]
+        return self._meters_per_unit() * ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5
+
     def a_star_balanced_search(self, start, goal):
-        """A* with safety-distance tradeoff optimization."""
+        """A* on cost = distance + safety penalty, guided by straight-line distance.
+
+        The heuristic is the straight-line distance to the goal, scaled so it is
+        never larger than the real walking distance. The safety penalty only
+        adds to the cost, so the heuristic is admissible and consistent and
+        A* returns the cheapest path.
+        """
         if start not in self.graph.graph:
             return f"Error: Start '{start}' not found", 0
         if goal not in self.graph.graph:
             return f"Error: Goal '{goal}' not found", 0
 
-        # Penalize unsafe routes significantly
-        def cost_function(distance, safety):
-            return distance + (10 - safety) * 50
-
-        # Priority queue initialization
-        open_set = [(0, start, 0)]
+        open_set = [(self.heuristic(start, goal), start)]
         came_from = {}
         g_score = {node: float('inf') for node in self.graph.graph}
         g_score[start] = 0
+        closed = set()
 
         while open_set:
-            current_f, current_node, current_cost = heapq.heappop(open_set)
-
-            # Goal reached
+            _, current_node = heapq.heappop(open_set)
+            if current_node in closed:
+                continue  # stale queue entry
             if current_node == goal:
                 path = self.reconstruct_path(came_from, current_node)
-                return path, sum(self.graph.graph[path[i]][path[i + 1]][0]
-                                 for i in range(len(path) - 1))
+                return path, self.path_distance(path)
+            closed.add(current_node)
 
-            # Evaluate neighbors
             for neighbor, (edge_distance, edge_safety) in self.graph.get_neighbors(current_node):
-                edge_cost = cost_function(edge_distance, edge_safety)
-                tentative_g_score = g_score[current_node] + edge_cost
-
-                if tentative_g_score < g_score[neighbor]:
+                tentative = g_score[current_node] + self.safety_cost(edge_distance, edge_safety)
+                if tentative < g_score[neighbor]:
                     came_from[neighbor] = current_node
-                    g_score[neighbor] = tentative_g_score
-                    # Admissible heuristic
-                    heuristic = edge_distance * 0.5
-                    f_score = tentative_g_score + heuristic
-                    heapq.heappush(open_set, (f_score, neighbor, tentative_g_score))
+                    g_score[neighbor] = tentative
+                    heapq.heappush(open_set, (tentative + self.heuristic(neighbor, goal), neighbor))
 
         return "No path found", 0
 
+    def dijkstra_shortest_search(self, start, goal):
+        """Dijkstra on walking distance: the truly shortest route in metres."""
+        if start not in self.graph.graph:
+            return f"Error: Start '{start}' not found", 0
+        if goal not in self.graph.graph:
+            return f"Error: Goal '{goal}' not found", 0
+        dist = {start: 0}
+        came_from = {}
+        queue = [(0, start)]
+        done = set()
+        while queue:
+            d, node = heapq.heappop(queue)
+            if node in done:
+                continue
+            if node == goal:
+                return self.reconstruct_path(came_from, goal), d
+            done.add(node)
+            for neighbor, (edge_distance, _) in self.graph.get_neighbors(node):
+                nd = d + edge_distance
+                if nd < dist.get(neighbor, float('inf')):
+                    dist[neighbor] = nd
+                    came_from[neighbor] = node
+                    heapq.heappush(queue, (nd, neighbor))
+        return "No path found", 0
+
+    def path_distance(self, path):
+        return sum(self.graph.graph[path[i]][path[i + 1]][0] for i in range(len(path) - 1))
+
     def greedy_safety_search(self, start, goal):
-        """Greedy approach prioritizing maximum safety."""
+        """Greedy search that always expands the next node reached by the safest edge.
+
+        This is a safety-first heuristic search, not textbook greedy best-first
+        search (which ranks nodes by estimated distance to the goal). It tends
+        to keep the walk on high-safety edges but does not guarantee the
+        safest possible route.
+        """
         if start not in self.graph.graph:
             return f"Error: Start '{start}' not found", 0
         if goal not in self.graph.graph:
@@ -372,7 +425,7 @@ class App:
                                                                                                 pady=(10, 0))
         self.algorithm_var = tk.StringVar(value="A* (Balanced)")
         algorithm_combo = ttk.Combobox(input_frame, textvariable=self.algorithm_var,
-                                       values=["A* (Balanced)", "Greedy (Safest)", "BFS (Shortest)"],
+                                       values=["A* (Balanced)", "Greedy (Safety-first)", "Dijkstra (Shortest distance)", "BFS (Fewest stops)"],
                                        state="readonly")
         algorithm_combo.pack(fill=tk.X, pady=5)
 
@@ -424,7 +477,7 @@ class App:
     def show_welcome(self):
         """Displays introductory information."""
         welcome = """
- Welcome to SafePath Finder!
+ Welcome to Path Assistant!
 
 ALGORITHM COMPARISON:
 
@@ -433,15 +486,20 @@ ALGORITHM COMPARISON:
    • Uses heuristic to find optimal balance
    • Best for general elderly navigation
 
-2. Greedy (Safest) - Maximum Safety  
-   • Always picks safest next step
-   • Prioritizes safety above all else
+2. Greedy (Safety-first)
+   • Always expands the safest next step
+   • Keeps to high-safety streets, may walk further
    • Best when safety is critical
 
-3. BFS (Shortest) - Minimum Distance
-   • Finds shortest path by number of hops
-   • Prioritizes distance over safety
-   • Best when time/distance is critical
+3. Dijkstra (Shortest distance)
+   • Finds the route with the fewest metres
+   • Ignores safety
+   • Best when distance is critical
+
+4. BFS (Fewest stops)
+   • Finds the route with the fewest landmarks to pass
+   • Ignores safety and distance
+   • Best for the simplest route to remember
 
 Try different algorithms to see how they find different paths!
 """
@@ -465,14 +523,18 @@ Try different algorithms to see how they find different paths!
             self.results_text.insert(tk.END, f" Finding balanced path (A*) from {start} to {goal}...\n\n")
             path, distance = self.finder.a_star_balanced_search(start, goal)
             algorithm_name = "A* Algorithm (Balanced Safety & Distance)"
-        elif algorithm == "Greedy (Safest)":
-            self.results_text.insert(tk.END, f" Finding safest path (Greedy) from {start} to {goal}...\n\n")
+        elif algorithm == "Greedy (Safety-first)":
+            self.results_text.insert(tk.END, f" Finding safety-first path (Greedy) from {start} to {goal}...\n\n")
             path, distance = self.finder.greedy_safety_search(start, goal)
-            algorithm_name = "Greedy Best-First Search (Maximum Safety)"
+            algorithm_name = "Greedy Search (Safest Next Step)"
+        elif algorithm == "Dijkstra (Shortest distance)":
+            self.results_text.insert(tk.END, f" Finding shortest path (Dijkstra) from {start} to {goal}...\n\n")
+            path, distance = self.finder.dijkstra_shortest_search(start, goal)
+            algorithm_name = "Dijkstra (Shortest Walking Distance)"
         else:
-            self.results_text.insert(tk.END, f" Finding shortest path (BFS) from {start} to {goal}...\n\n")
+            self.results_text.insert(tk.END, f" Finding fewest-stops path (BFS) from {start} to {goal}...\n\n")
             path, distance = self.finder.bfs_shortest_search(start, goal)
-            algorithm_name = "Breadth-First Search (Shortest Distance)"
+            algorithm_name = "Breadth-First Search (Fewest Stops)"
 
         # Results presentation
         if isinstance(path, list):
